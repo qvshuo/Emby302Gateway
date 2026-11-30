@@ -32,8 +32,70 @@ type gateway struct {
 	api            *http.Client
 }
 
-type playbackUser struct{}
-type originalRequest struct{}
+type routeKind uint8
+
+const (
+	routePassthrough routeKind = iota
+	routePlaybackInfo
+	routePlayerScript
+	routeVideoDirect
+)
+
+type requestPlan struct {
+	original       *http.Request
+	kind           routeKind
+	itemID         string
+	playbackUserID string
+}
+
+type requestPlanKey struct{}
+
+type videoOutcome uint8
+
+const (
+	outcomePassthrough videoOutcome = iota
+	outcomeRedirect
+	outcomeFallback
+)
+
+type videoStage string
+
+const (
+	stageAuth     videoStage = "auth"
+	stageItem     videoStage = "item"
+	stageSource   videoStage = "source"
+	stageOpenList videoStage = "openlist"
+)
+
+type fallbackReason string
+
+const (
+	reasonNone             fallbackReason = ""
+	reasonMissingIdentity  fallbackReason = "missing_identity"
+	reasonUserUnconfirmed  fallbackReason = "user_unconfirmed"
+	reasonPlaybackDisabled fallbackReason = "playback_disabled"
+	reasonItemNotFound     fallbackReason = "item_not_found"
+	reasonSourceNotFound   fallbackReason = "source_not_found"
+	reasonOpenListMismatch fallbackReason = "openlist_mismatch"
+	reasonRequest          fallbackReason = "request"
+	reasonTimeout          fallbackReason = "timeout"
+	reasonCanceled         fallbackReason = "canceled"
+	reasonTransport        fallbackReason = "transport"
+	reasonStatus           fallbackReason = "status"
+	reasonJSON             fallbackReason = "json"
+	reasonAPI              fallbackReason = "api"
+	reasonURL              fallbackReason = "url"
+)
+
+type videoDecision struct {
+	outcome    videoOutcome
+	stage      videoStage
+	reason     fallbackReason
+	statusCode int
+	apiCode    int
+	rawURL     string
+	itemFound  bool
+}
 
 var (
 	authParameter    = regexp.MustCompile(`(?i)(?:^|[\s,])(UserId|DeviceId|Token)=("[^"]*"|[^,\s]+)`)
@@ -41,6 +103,35 @@ var (
 	videoRoute       = regexp.MustCompile(`(?i)^(?:/emby)?/videos/([^/]+)/(?:stream(?:\.[^/]+)?|original(?:\.[^/]+)?)$`)
 	playerExpression = regexp.MustCompile(`mediaSource\.IsRemote\s*&&\s*"DirectPlay"\s*===\s*playMethod\s*\?\s*null\s*:\s*"anonymous"`)
 )
+
+func classifyRequest(r *http.Request) requestPlan {
+	if r.Method == "GET" || r.Method == "POST" {
+		if match := playbackRoute.FindStringSubmatch(r.URL.Path); len(match) > 0 {
+			return requestPlan{original: r, kind: routePlaybackInfo, itemID: match[1]}
+		}
+	}
+	if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/basehtmlplayer.js") {
+		return requestPlan{original: r, kind: routePlayerScript}
+	}
+	if r.Method == "GET" && r.Header.Get("Upgrade") == "" {
+		if match := videoRoute.FindStringSubmatch(r.URL.Path); len(match) > 0 {
+			last := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			direct := strings.EqualFold(queryValue(r.URL.Query(), "Static"), "true") || strings.HasPrefix(strings.ToLower(last), "original")
+			if direct {
+				return requestPlan{original: r, kind: routeVideoDirect, itemID: match[1]}
+			}
+		}
+	}
+	return requestPlan{original: r, kind: routePassthrough}
+}
+
+func requestPlanFrom(r *http.Request) *requestPlan {
+	if p, ok := r.Context().Value(requestPlanKey{}).(*requestPlan); ok && p != nil {
+		return p
+	}
+	p := classifyRequest(r)
+	return &p
+}
 
 func loadConfig() (config, error) {
 	env := map[string]string{}
@@ -97,12 +188,15 @@ func newGateway(c config) *gateway {
 	g.proxy = &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(p *httputil.ProxyRequest) {
+			plan := requestPlanFrom(p.In)
 			p.SetURL(emby)
-			p.Out = p.Out.WithContext(context.WithValue(p.Out.Context(), originalRequest{}, p.In))
+			if p.In.Context().Value(requestPlanKey{}) == nil {
+				p.Out = p.Out.WithContext(context.WithValue(p.Out.Context(), requestPlanKey{}, plan))
+			}
 			p.Out.Host = p.In.Host
 			p.Out.URL.RawQuery = p.In.URL.RawQuery
 			p.SetXForwarded()
-			if (playbackRoute.MatchString(p.In.URL.Path) && (p.In.Method == "GET" || p.In.Method == "POST")) || (p.In.Method == "GET" && strings.HasSuffix(p.In.URL.Path, "/basehtmlplayer.js")) {
+			if plan.kind == routePlaybackInfo || plan.kind == routePlayerScript {
 				p.Out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
@@ -176,13 +270,12 @@ func (g *gateway) openlistPath(path string) string {
 }
 
 func (g *gateway) modifyResponse(res *http.Response) error {
-	r, _ := res.Request.Context().Value(originalRequest{}).(*http.Request)
+	plan := requestPlanFrom(res.Request)
+	r := plan.original
 	if r == nil {
 		r = res.Request
 	}
-	playback := playbackRoute.FindStringSubmatch(r.URL.Path)
-	player := strings.HasSuffix(r.URL.Path, "/basehtmlplayer.js") && r.Method == "GET"
-	if res.StatusCode != http.StatusOK || (r.Method != "GET" && r.Method != "POST") || (len(playback) == 0 && !player) || (res.Header.Get("Content-Encoding") != "" && res.Header.Get("Content-Encoding") != "identity") {
+	if res.StatusCode != http.StatusOK || (plan.kind != routePlaybackInfo && plan.kind != routePlayerScript) || (res.Header.Get("Content-Encoding") != "" && res.Header.Get("Content-Encoding") != "identity") {
 		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20+1))
@@ -198,13 +291,14 @@ func (g *gateway) modifyResponse(res *http.Response) error {
 	}
 	res.Body.Close()
 	modified := data
-	if player {
+	switch plan.kind {
+	case routePlayerScript:
 		// Only sources rewritten by this gateway receive the CORS exception.
 		modified = playerExpression.ReplaceAllFunc(data, func(original []byte) []byte {
 			return []byte("mediaSource.XOpenListDirectStream?null:(" + string(original) + ")")
 		})
-	} else {
-		modified = g.playbackInfo(r, data, playback[1])
+	case routePlaybackInfo:
+		modified = g.playbackInfo(r, data, plan.itemID)
 	}
 	res.Body = io.NopCloser(bytes.NewReader(modified))
 	if !bytes.Equal(data, modified) {
@@ -239,6 +333,7 @@ func (g *gateway) playbackInfo(r *http.Request, data []byte, item string) []byte
 		if json.Unmarshal(raw, &media) != nil || media.ID == "" || !media.IsRemote || media.IsInfiniteStream || g.openlistPath(media.Path) == "" || json.Unmarshal(raw, &source) != nil {
 			continue
 		}
+		// PlaybackInfo JSON lacks the .strm library path, so audio-only sources are filtered via MediaStreams here.
 		if len(media.MediaStreams) > 0 {
 			video := false
 			for _, stream := range media.MediaStreams {
@@ -249,6 +344,7 @@ func (g *gateway) playbackInfo(r *http.Request, data []byte, item string) []byte
 			}
 		}
 		q := r.URL.Query()
+		// Preserve query api_key/X-Emby-Token precedence over header tokens for caller URL compatibility.
 		if queryValue(q, "api_key") == "" && queryValue(q, "X-Emby-Token") == "" {
 			token := requestValue(r, "Token")
 			if token == "" {
@@ -265,7 +361,7 @@ func (g *gateway) playbackInfo(r *http.Request, data []byte, item string) []byte
 		}
 		setQuery(q, "MediaSourceId", media.ID)
 		setQuery(q, "Static", "true")
-		user, _ := r.Context().Value(playbackUser{}).(string)
+		user := requestPlanFrom(r).playbackUserID
 		if user == "" {
 			user = requestValue(r, "UserId")
 		}
@@ -305,7 +401,18 @@ func (g *gateway) playbackInfo(r *http.Request, data []byte, item string) []byte
 	return modified
 }
 
-func (g *gateway) embyJSON(r *http.Request, path string, q url.Values, body any) bool {
+func transportFailureReason(err error) fallbackReason {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return reasonTimeout
+	case errors.Is(err, context.Canceled):
+		return reasonCanceled
+	default:
+		return reasonTransport
+	}
+}
+
+func (g *gateway) fetchEmbyJSON(r *http.Request, path string, q url.Values, body any) (fallbackReason, int) {
 	u := *g.emby
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawPath = ""
@@ -317,8 +424,7 @@ func (g *gateway) embyJSON(r *http.Request, path string, q url.Values, body any)
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(r.Context(), "GET", u.String(), nil)
 	if err != nil {
-		log.Printf("[video] emby_lookup_failed reason=request")
-		return false
+		return reasonRequest, 0
 	}
 	req.Header = r.Header.Clone()
 	req.Header.Del("Range")
@@ -331,22 +437,28 @@ func (g *gateway) embyJSON(r *http.Request, path string, q url.Values, body any)
 	req.Header.Set("Accept-Encoding", "identity")
 	res, err := g.api.Do(req)
 	if err != nil {
-		log.Printf("[video] emby_lookup_failed reason=transport")
-		return false
+		return transportFailureReason(err), 0
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		log.Printf("[video] emby_lookup_failed reason=status status=%d", res.StatusCode)
-		return false
+		return reasonStatus, res.StatusCode
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(body) != nil {
-		log.Printf("[video] emby_lookup_failed reason=json")
+		return reasonJSON, 0
+	}
+	return reasonNone, 0
+}
+
+func (g *gateway) embyJSON(r *http.Request, path string, q url.Values, body any) bool {
+	reason, status := g.fetchEmbyJSON(r, path, q, body)
+	if reason != reasonNone {
+		logEmbyLookupFailure("", reason, status)
 		return false
 	}
 	return true
 }
 
-func (g *gateway) mediaPath(r *http.Request, item string) string {
+func (g *gateway) resolveMediaPath(r *http.Request, item string) (string, videoDecision) {
 	q := url.Values{"Ids": {item}, "Fields": {"Path,MediaSources"}}
 	if requestValue(r, "Token") != g.cfg.key {
 		userID := requestValue(r, "UserId")
@@ -356,7 +468,11 @@ func (g *gateway) mediaPath(r *http.Request, item string) string {
 				DeviceID string `json:"DeviceId"`
 				UserID   string `json:"UserId"`
 			}
-			if device != "" && g.embyJSON(r, "/Sessions", url.Values{"DeviceId": {device}}, &sessions) {
+			if device != "" {
+				reason, status := g.fetchEmbyJSON(r, "/Sessions", url.Values{"DeviceId": {device}}, &sessions)
+				if reason != reasonNone {
+					return "", videoDecision{outcome: outcomeFallback, stage: stageAuth, reason: reason, statusCode: status}
+				}
 				for _, session := range sessions {
 					if session.DeviceID == device {
 						userID = session.UserID
@@ -365,13 +481,23 @@ func (g *gateway) mediaPath(r *http.Request, item string) string {
 				}
 			}
 		}
+		if userID == "" {
+			return "", videoDecision{outcome: outcomeFallback, stage: stageAuth, reason: reasonMissingIdentity}
+		}
 		var user struct {
 			ID     string `json:"Id"`
 			Policy struct{ EnableMediaPlayback bool }
 		}
 		// Seeing an item does not grant playback; Emby must authorize the caller's user policy.
-		if userID == "" || !g.embyJSON(r, "/Users/"+url.PathEscape(userID), url.Values{}, &user) || !strings.EqualFold(user.ID, userID) || !user.Policy.EnableMediaPlayback {
-			return ""
+		reason, status := g.fetchEmbyJSON(r, "/Users/"+url.PathEscape(userID), url.Values{}, &user)
+		if reason != reasonNone {
+			return "", videoDecision{outcome: outcomeFallback, stage: stageAuth, reason: reason, statusCode: status}
+		}
+		if !strings.EqualFold(user.ID, userID) {
+			return "", videoDecision{outcome: outcomeFallback, stage: stageAuth, reason: reasonUserUnconfirmed}
+		}
+		if !user.Policy.EnableMediaPlayback {
+			return "", videoDecision{outcome: outcomeFallback, stage: stageAuth, reason: reasonPlaybackDisabled}
 		}
 		q.Set("UserId", user.ID)
 	}
@@ -386,40 +512,51 @@ func (g *gateway) mediaPath(r *http.Request, item string) string {
 			}
 		}
 	}
-	if !g.embyJSON(r, "/Items", q, &body) || len(body.Items) != 1 {
-		return ""
+	reason, status := g.fetchEmbyJSON(r, "/Items", q, &body)
+	if reason != reasonNone {
+		return "", videoDecision{outcome: outcomeFallback, stage: stageItem, reason: reason, statusCode: status}
+	}
+	if len(body.Items) != 1 {
+		return "", videoDecision{outcome: outcomeFallback, stage: stageItem, reason: reasonItemNotFound}
 	}
 	mediaItem := body.Items[0]
 	if !strings.HasSuffix(strings.ToLower(mediaItem.Path), ".strm") || strings.EqualFold(mediaItem.MediaType, "Audio") {
-		return ""
+		return "", videoDecision{outcome: outcomePassthrough, stage: stageItem, itemFound: true}
 	}
 	sourceID := queryValue(r.URL.Query(), "MediaSourceId")
 	for _, source := range mediaItem.MediaSources {
 		if sourceID != "" && source.ID != sourceID {
 			continue
 		}
-		if source.IsRemote && !source.IsInfiniteStream {
-			return g.openlistPath(source.Path)
+		if !source.IsRemote || source.IsInfiniteStream {
+			return "", videoDecision{outcome: outcomePassthrough, stage: stageSource, itemFound: true}
 		}
-		return ""
+		path := g.openlistPath(source.Path)
+		if path == "" {
+			return "", videoDecision{outcome: outcomeFallback, stage: stageSource, reason: reasonOpenListMismatch, itemFound: true}
+		}
+		return path, videoDecision{outcome: outcomeRedirect, stage: stageSource, itemFound: true}
 	}
-	return ""
+	return "", videoDecision{outcome: outcomeFallback, stage: stageSource, reason: reasonSourceNotFound, itemFound: true}
 }
 
-func (g *gateway) resolve(r *http.Request, path string) string {
+func (g *gateway) mediaPath(r *http.Request, item string) string {
+	path, _ := g.resolveMediaPath(r, item)
+	return path
+}
+
+func (g *gateway) resolveOpenList(r *http.Request, path string) videoDecision {
 	data, _ := json.Marshal(map[string]string{"path": path})
 	req, err := http.NewRequestWithContext(r.Context(), "POST", g.cfg.openlist+"/api/fs/get", bytes.NewReader(data))
 	if err != nil {
-		log.Printf("[openlist] resolve_failed reason=request")
-		return ""
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: reasonRequest}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", g.cfg.token)
 	req.Header.Set("User-Agent", r.UserAgent())
 	res, err := g.api.Do(req)
 	if err != nil {
-		log.Printf("[openlist] resolve_failed reason=transport")
-		return ""
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: transportFailureReason(err)}
 	}
 	defer res.Body.Close()
 	var body struct {
@@ -429,27 +566,95 @@ func (g *gateway) resolve(r *http.Request, path string) string {
 		}
 	}
 	if res.StatusCode != http.StatusOK {
-		log.Printf("[openlist] resolve_failed reason=status status=%d", res.StatusCode)
-		return ""
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: reasonStatus, statusCode: res.StatusCode}
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&body) != nil {
-		log.Printf("[openlist] resolve_failed reason=json")
-		return ""
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: reasonJSON}
 	}
 	if body.Code != 200 {
-		log.Printf("[openlist] resolve_failed reason=api code=%d", body.Code)
-		return ""
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: reasonAPI, apiCode: body.Code}
 	}
 	u, err := url.Parse(body.Data.RawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		log.Printf("[openlist] resolve_failed reason=url")
+		return videoDecision{outcome: outcomeFallback, stage: stageOpenList, reason: reasonURL}
+	}
+	return videoDecision{outcome: outcomeRedirect, stage: stageOpenList, rawURL: u.String()}
+}
+
+func (g *gateway) resolve(r *http.Request, path string) string {
+	dec := g.resolveOpenList(r, path)
+	if dec.outcome != outcomeRedirect {
+		logOpenListFailure("", dec)
 		return ""
 	}
-	return u.String()
+	return dec.rawURL
+}
+
+func (g *gateway) resolveVideo(r *http.Request, item string) videoDecision {
+	path, dec := g.resolveMediaPath(r, item)
+	if path == "" {
+		return dec
+	}
+	dec = g.resolveOpenList(r, path)
+	dec.itemFound = true
+	return dec
+}
+
+func logEmbyLookupFailure(stage videoStage, reason fallbackReason, status int) {
+	switch {
+	case stage != "" && reason == reasonStatus:
+		log.Printf("[video] emby_lookup_failed stage=%s reason=%s status=%d", stage, reason, status)
+	case stage != "":
+		log.Printf("[video] emby_lookup_failed stage=%s reason=%s", stage, reason)
+	case reason == reasonStatus:
+		log.Printf("[video] emby_lookup_failed reason=%s status=%d", reason, status)
+	default:
+		log.Printf("[video] emby_lookup_failed reason=%s", reason)
+	}
+}
+
+func logOpenListFailure(item string, dec videoDecision) {
+	switch {
+	case dec.itemFound && item != "" && dec.reason == reasonStatus:
+		log.Printf("[openlist] resolve_failed item=%s reason=%s status=%d", item, dec.reason, dec.statusCode)
+	case dec.itemFound && item != "" && dec.reason == reasonAPI:
+		log.Printf("[openlist] resolve_failed item=%s reason=%s code=%d", item, dec.reason, dec.apiCode)
+	case dec.itemFound && item != "":
+		log.Printf("[openlist] resolve_failed item=%s reason=%s", item, dec.reason)
+	case dec.reason == reasonStatus:
+		log.Printf("[openlist] resolve_failed reason=%s status=%d", dec.reason, dec.statusCode)
+	case dec.reason == reasonAPI:
+		log.Printf("[openlist] resolve_failed reason=%s code=%d", dec.reason, dec.apiCode)
+	default:
+		log.Printf("[openlist] resolve_failed reason=%s", dec.reason)
+	}
+}
+
+func logVideoDecision(item string, dec videoDecision) {
+	switch dec.outcome {
+	case outcomeRedirect:
+		log.Printf("[video] redirect item=%s", item)
+	case outcomeFallback:
+		if dec.stage == stageOpenList {
+			logOpenListFailure(item, dec)
+			return
+		}
+		switch dec.reason {
+		case reasonRequest, reasonTimeout, reasonCanceled, reasonTransport, reasonStatus, reasonJSON:
+			logEmbyLookupFailure(dec.stage, dec.reason, dec.statusCode)
+		default:
+			if dec.itemFound {
+				log.Printf("[video] fallback item=%s stage=%s reason=%s", item, dec.stage, dec.reason)
+			} else {
+				log.Printf("[video] fallback stage=%s reason=%s", dec.stage, dec.reason)
+			}
+		}
+	}
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "POST" && playbackRoute.MatchString(r.URL.Path) && r.Body != nil {
+	plan := classifyRequest(r)
+	if plan.kind == routePlaybackInfo && r.Method == "POST" && r.Body != nil {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20+1))
 		r.Body = struct {
 			io.Reader
@@ -459,26 +664,21 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			UserID string `json:"UserId"`
 		}
 		if err == nil && len(body) <= 8<<20 && json.Unmarshal(body, &input) == nil && input.UserID != "" {
-			r = r.WithContext(context.WithValue(r.Context(), playbackUser{}, input.UserID))
+			plan.playbackUserID = input.UserID
 		}
 	}
-	match := videoRoute.FindStringSubmatch(r.URL.Path)
-	direct := strings.EqualFold(queryValue(r.URL.Query(), "Static"), "true") || strings.HasPrefix(strings.ToLower(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]), "original")
-	if r.Method == "GET" && len(match) > 0 && direct && r.Header.Get("Upgrade") == "" {
+	r = r.WithContext(context.WithValue(r.Context(), requestPlanKey{}, &plan))
+	plan.original = r
+	if plan.kind == routeVideoDirect {
 		// Authorize and classify through Emby before resolving the CDN URL.
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		probe := r.Clone(ctx)
-		path := g.mediaPath(probe, match[1])
-		raw := ""
-		if path != "" {
-			raw = g.resolve(probe, path)
-		}
+		decision := g.resolveVideo(r.Clone(ctx), plan.itemID)
 		cancel()
-		if raw != "" {
-			w.Header().Set("Location", raw)
+		logVideoDecision(plan.itemID, decision)
+		if decision.outcome == outcomeRedirect {
+			w.Header().Set("Location", decision.rawURL)
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusFound)
-			log.Printf("[video] redirect item=%s", match[1])
 			return
 		}
 	}
