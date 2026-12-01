@@ -12,17 +12,17 @@ go run .
 
 ## Config
 
-- Copy `docker-compose.example.yml` to `docker-compose.yml` and fill in its environment mapping.
+- Copy `.env.example` to `.env` and fill in the configuration; `compose.yaml` passes it to the container.
 - Required: `EMBY_HOST`, `EMBY_API_KEY`, `OPENLIST_ADDR`, `OPENLIST_TOKEN`.
 - Optional: `PORT` (default `18096`).
 - `PORT` is validated as an integer from 1 to 65535 at startup.
-- `docker-compose.yml` contains secrets and must not be committed. The program does not load `.env`.
+- `.env` contains secrets and must not be committed. The program does not load `.env` directly.
 
 ## Key Files
 
 - `main.go` - single Go entry point and all runtime logic.
 - `main_test.go` - standard-library regression tests and benchmarks.
-- `docker-compose.example.yml`, `Dockerfile` - container deployment and public environment template.
+- `compose.yaml`, `.env.example`, `Dockerfile` - container deployment and public environment template.
 - `README.md` - user-facing setup and behavior documentation.
 
 ## Architecture

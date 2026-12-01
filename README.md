@@ -45,10 +45,10 @@ git clone https://github.com/qvshuo/Emby302Gateway.git --depth=1 && cd Emby302Ga
 ## 配置：
 
 ```
-cp docker-compose.example.yml docker-compose.yml
+cp .env.example .env
 ```
 
-编辑 `docker-compose.yml` 中的 `environment`，填写 Emby 和 OpenList 地址及令牌。
+编辑 `.env`，填写 Emby 和 OpenList 地址及令牌。Docker Compose 会将其中的配置传入容器；`.env` 包含密钥，请勿提交。
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
