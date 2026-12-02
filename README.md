@@ -13,20 +13,20 @@ flowchart LR
     P --> N["客户端正常播放"]
 ```
 
-## 前提：
+## 前提
 
 STRM 指向 OpenList 的 `/d/...` 文件地址。
 
 可用示例：
 
-```
+```text
 https://openlist.example.com/d/Movies/example.mp4
 http://localhost:5244/d/example.mp4
 ```
 
 无效示例：
 
-```
+```text
 https://openlist.example.com/p/Movies/example.mp4
 https://openlist.example.com/s/example.mp4
 https://cdn.example.com/file/example.mp4
@@ -34,50 +34,41 @@ https://cdn.example.com/file/example.mp4
 alist://xxx
 ```
 
-## 安装：
+## 部署
 
-克隆此仓库到本地：
+1. 克隆仓库并准备配置文件：
 
-```
+```bash
 git clone https://github.com/qvshuo/Emby302Gateway.git --depth=1 && cd Emby302Gateway
-```
-
-## 配置：
-
-```
 cp .env.example .env
 ```
 
-编辑 `.env`，填写 Emby 和 OpenList 地址及令牌。Docker Compose 会将其中的配置传入容器；`.env` 包含密钥，请勿提交。
+2. 编辑 `.env`，填写 Emby 和 OpenList 地址及密钥（Docker Compose 会自动加载；`.env` 包含密钥，请勿提交）：
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `EMBY_HOST` | Emby HTTP(S) 地址，必填 | — |
-| `EMBY_API_KEY` | Emby API 密钥，必填 | — |
-| `OPENLIST_ADDR` | OpenList HTTP(S) 地址，必须与 STRM 地址的协议、主机和端口一致，必填 | — |
-| `OPENLIST_TOKEN` | OpenList 令牌，必填 | — |
+| `EMBY_HOST` | Emby HTTP(S) 地址 | 必填 |
+| `EMBY_API_KEY` | Emby API 密钥（设置 → API 密钥） | 必填 |
+| `OPENLIST_ADDR` | OpenList HTTP(S) 地址，协议、主机、端口及路径前缀需与 STRM 一致 | 必填 |
+| `OPENLIST_TOKEN` | OpenList 令牌（管理 → 设置 → 其他 → 令牌） | 必填 |
 | `PORT` | 网关监听端口，1–65535 | `18096` |
 
-OpenList 令牌位于「管理 → 设置 → 其他 → 令牌」。
-
-## 启动：
-
-使用 Docker Compose：
+3. 启动服务（默认使用 `network_mode: host`）：
 
 ```bash
 docker compose up -d --build
 ```
 
-## 连接：
+## 连接
 
-将 Emby 客户端的服务器地址配置为此网关地址：`http://你的服务器IP:18096`；
+将 Emby 客户端的服务器地址配置为网关地址：`http://你的服务器IP:18096`。
 
-播放 STRM 视频时，实际请求将通过 302 重定向解析为 OpenList 返回的 CDN 直链，从而不再受 Emby 所在设备的网络带宽限制；本地视频及其他无法解析为 OpenList 直链的资源，由本网关透传给 Emby 处理。
+播放符合条件的 STRM 视频时，网关会通过 302 重定向返回 OpenList 解析的 CDN 直链，不再占用 Emby 所在设备的下行带宽；本地视频、转码、音频及其他无法解析的资源由网关直接透传给 Emby 处理。
 
-## 教程：
+## 教程
 
-[OpenList + STRM + rclone + Emby + 302 重定向网关（Deno）的家庭影院部署方案](https://anjing.art/posts/2026-01-16-OpenList%20+%20STRM%20+%20rclone%20+%20Emby%20+%20302%20重定向网关（Deno）的家庭影院部署方案)
+- [OpenList + STRM + rclone + Emby + 302 重定向网关（Deno）的家庭影院部署方案](https://anjing.art/posts/2026-01-16-OpenList%20+%20STRM%20+%20rclone%20+%20Emby%20+%20302%20重定向网关（Deno）的家庭影院部署方案)（整体架构与配置思路通用，本仓库已改用 Go 实现）
 
 ## License
 
-MIT
+[MIT](LICENSE)
