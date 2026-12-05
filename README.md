@@ -43,7 +43,7 @@ git clone https://github.com/qvshuo/Emby302Gateway.git --depth=1 && cd Emby302Ga
 cp .env.example .env
 ```
 
-2. 编辑 `.env`，填写 Emby 和 OpenList 地址及密钥（Docker Compose 会自动加载；`.env` 包含密钥，请勿提交）：
+2. 编辑 `.env`，填写 Emby 和 OpenList 地址及密钥：
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ cp .env.example .env
 | `OPENLIST_TOKEN` | OpenList 令牌（管理 → 设置 → 其他 → 令牌） | 必填 |
 | `PORT` | 网关监听端口，1–65535 | `18096` |
 
-3. 启动服务（默认使用 `network_mode: host`）：
+3. 启动服务：
 
 ```bash
 docker compose up -d --build
@@ -63,11 +63,11 @@ docker compose up -d --build
 
 将 Emby 客户端的服务器地址配置为网关地址：`http://你的服务器IP:18096`。
 
-播放符合条件的 STRM 视频时，网关会通过 302 重定向返回 OpenList 解析的 CDN 直链，不再占用 Emby 所在设备的下行带宽；本地视频、转码、音频及其他无法解析的资源由网关直接透传给 Emby 处理。
+播放符合条件的 STRM 视频时，网关通过 302 重定向让客户端直连 OpenList 解析出的 CDN 直链，省去 Emby 所在设备传输视频的上下行流量。本地视频、音频、转码请求及无法解析为直链的资源均转发给 Emby。
 
 ## 教程
 
-- [OpenList + STRM + rclone + Emby + 302 重定向网关（Deno）的家庭影院部署方案](https://anjing.art/posts/2026-01-16-OpenList%20+%20STRM%20+%20rclone%20+%20Emby%20+%20302%20重定向网关（Deno）的家庭影院部署方案)（整体架构与配置思路通用，本仓库已改用 Go 实现）
+- [OpenList + STRM + Emby + 302 重定向网关的家庭影院部署方案](https://anjing.art/posts/2026-01-16-OpenList%20%2B%20STRM%20%2B%20Emby%20%2B%20302%20%E9%87%8D%E5%AE%9A%E5%90%91%E7%BD%91%E5%85%B3%E7%9A%84%E5%AE%B6%E5%BA%AD%E5%BD%B1%E9%99%A2%E9%83%A8%E7%BD%B2%E6%96%B9%E6%A1%88)
 
 ## License
 
